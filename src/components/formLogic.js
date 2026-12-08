@@ -714,20 +714,15 @@ export const formLogicFn = (t) => {
 
                     // Use custom short code if provided, otherwise let backend generate it once
                     let shortCode = this.customShortCode.trim();
-                    let isFirstRequest = true;
 
                     // Shorten each link type
                     for (const [type, url] of Object.entries(generatedLinks)) {
                         try {
-                            let apiUrl = `${origin}/shorten-v2?url=${encodeURIComponent(url)}`;
-
-                            // For the first request, either use custom code or let backend generate
-                            // For subsequent requests, use the code from first request
-                            if (shortCode) {
-                                apiUrl += `&shortCode=${encodeURIComponent(shortCode)}`;
-                            }
-
-                            const response = await fetch(apiUrl);
+                            const response = await fetch(`${origin}/shorten-v2`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ url, shortCode: shortCode || undefined })
+                            });
                             if (!response.ok) {
                                 throw new Error(`Failed to shorten ${type} link`);
                             }
@@ -735,10 +730,9 @@ export const formLogicFn = (t) => {
 
                             // If this is the first request and no custom code was provided,
                             // use the backend-generated code for all subsequent requests
-                            if (isFirstRequest && !shortCode) {
+                            if (!shortCode) {
                                 shortCode = returnedCode;
                             }
-                            isFirstRequest = false;
 
                             // Map types to their corresponding path prefixes
                             const prefixMap = {

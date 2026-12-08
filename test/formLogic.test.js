@@ -233,10 +233,15 @@ describe('subscription QR codes', () => {
     expect(data.qrCode.src).toMatch(/^data:image\/svg\+xml/);
     expect(data.qrCode.message).toBe('Using a short link');
     expect(data.shortening).toBe(false);
-    for (const [request] of fetchMock.mock.calls) {
-      const original = new URL(new URL(request).searchParams.get('url'));
-      expect(original.searchParams.get('config')).toBe(node);
-    }
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    fetchMock.mock.calls.forEach(([request, options], index) => {
+      expect(request).toBe('https://example.com/shorten-v2');
+      expect(options.method).toBe('POST');
+      expect(options.headers['Content-Type']).toBe('application/json');
+      const { url, shortCode } = JSON.parse(options.body);
+      expect(new URL(url).searchParams.get('config')).toBe(node);
+      expect(shortCode).toBe(index === 0 ? undefined : 'shared-code');
+    });
   });
 
   it('encodes ordinary long URLs and existing short URLs without storage requests', async () => {

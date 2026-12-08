@@ -308,14 +308,8 @@ export function createApp(bindings = {}) {
             const requestUserAgent = getRequestHeader(c.req, 'User-Agent');
             const singboxConfigVersion = resolveSingboxConfigVersion(requestedSingboxVersion, requestUserAgent);
 
-            let baseConfig = singboxConfigVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
-            if (configId) {
-                const storage = requireConfigStorage(services.configStorage);
-                const storedConfig = await storage.getConfigById(configId);
-                if (storedConfig) {
-                    baseConfig = storedConfig;
-                }
-            }
+            const defaultConfig = singboxConfigVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
+            const baseConfig = await loadStoredConfig(services.configStorage, configId, 'singbox') ?? defaultConfig;
 
             const builder = new SingboxConfigBuilder(
                 config,
@@ -366,11 +360,7 @@ export function createApp(bindings = {}) {
             const configId = c.req.query('configId');
             const lang = c.get('lang');
 
-            let baseConfig;
-            if (configId) {
-                const storage = requireConfigStorage(services.configStorage);
-                baseConfig = await storage.getConfigById(configId);
-            }
+            const baseConfig = await loadStoredConfig(services.configStorage, configId, 'clash');
 
             const builder = new ClashConfigBuilder(
                 config,
@@ -419,11 +409,7 @@ export function createApp(bindings = {}) {
             const configId = c.req.query('configId');
             const lang = c.get('lang');
 
-            let baseConfig;
-            if (configId) {
-                const storage = requireConfigStorage(services.configStorage);
-                baseConfig = await storage.getConfigById(configId);
-            }
+            const baseConfig = await loadStoredConfig(services.configStorage, configId, 'surge');
 
             const builder = new SurgeConfigBuilder(
                 config,
@@ -534,11 +520,19 @@ export function createApp(bindings = {}) {
         return c.text(encodeBase64(finalString), 200, responseHeaders);
     });
 
-    app.get('/shorten-v2', async (c) => {
+    app.on(['GET', 'POST'], '/shorten-v2', async (c) => {
         try {
-            const url = c.req.query('url');
+            // Long subscription URLs can exceed the request line limit when encoded again.
+            const params = c.req.method === 'POST' ? await c.req.json().catch(() => null) : c.req.query();
+            const { url, shortCode } = params ?? {};
             if (!url) {
                 return c.text('Missing URL parameter', 400);
+            }
+            if (typeof url !== 'string') {
+                return c.text('Invalid URL parameter', 400);
+            }
+            if (shortCode !== undefined && typeof shortCode !== 'string') {
+                return c.text('Invalid shortCode parameter', 400);
             }
             let parsedUrl;
             try {
@@ -549,7 +543,7 @@ export function createApp(bindings = {}) {
             const queryString = parsedUrl.search;
 
             const shortLinks = requireShortLinkService(services.shortLinks);
-            const code = await shortLinks.createShortLink(queryString, c.req.query('shortCode'));
+            const code = await shortLinks.createShortLink(queryString, shortCode);
             return c.text(code);
         } catch (error) {
             return handleError(c, error, runtime.logger);
@@ -1051,6 +1045,12 @@ function requireInputLog(service) {
         throw new MissingDependencyError('Input logging functionality is unavailable');
     }
     return service;
+}
+
+async function loadStoredConfig(service, configId, format) {
+    // All output links can carry the same ID, but only its own format can use it.
+    if (!configId?.startsWith(`${format}_`)) return null;
+    return requireConfigStorage(service).getConfigById(configId);
 }
 
 function requireConfigStorage(service) {

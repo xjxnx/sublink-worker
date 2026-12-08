@@ -114,4 +114,73 @@ proxy-groups:
         expect(text).toBeTruthy();
         expect(kvMock.put).toHaveBeenCalled();
     });
+
+    it('POST /shorten-v2 preserves a long encoded URL and its custom short code', async () => {
+        const app = createTestApp();
+        const query = new URLSearchParams({ config: 'vless://node?' + '+'.repeat(4000), configId: 'clash_test' });
+        const url = 'http://localhost/clash?' + query;
+        const shortCode = 'custom-code';
+        expect(encodeURIComponent(url).length).toBeGreaterThan(16 * 1024);
+
+        const res = await app.request('/shorten-v2', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, shortCode })
+        });
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe(shortCode);
+
+        const redirect = await app.request('/c/' + shortCode);
+        expect(redirect.status).toBe(302);
+        expect(redirect.headers.get('location')).toBe(url);
+    });
+
+    it.each(['{', '{}', '{"url":"not a URL"}', '{"url":["http://localhost"]}', '{"url":"http://localhost","shortCode":42}'])(
+        'POST /shorten-v2 rejects invalid payload %s', async (body) => {
+            const app = createTestApp();
+            const res = await app.request('/shorten-v2', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body
+            });
+            expect(res.status).toBe(400);
+        }
+    );
+
+    it.each(['singbox', 'clash', 'surge'])('GET /%s only uses stored configs for its own format', async (format) => {
+        const app = createTestApp();
+        const configs = {
+            singbox: [{ route: { rules: [] }, log: { level: 'trace' } }, '"level":"trace"'],
+            clash: ['log-level: debug', 'log-level: debug'],
+            surge: [{ general: { 'test-timeout': 42 } }, 'test-timeout = 42']
+        };
+        const config = 'trojan://password@node.example:443#Node';
+        const save = async (type) => {
+            const res = await app.request('/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ type, content: configs[type][0] })
+            });
+            expect(res.status).toBe(200);
+            return res.text();
+        };
+        const render = async (configId) => {
+            const res = await app.request('/' + format + '?' + new URLSearchParams({ config, configId }));
+            expect(res.status).toBe(200);
+            const text = await res.text();
+            return format === 'singbox' ? JSON.stringify(JSON.parse(text)) : text;
+        };
+
+        const ownId = await save(format);
+        expect(await render(ownId)).toContain(configs[format][1]);
+        for (const otherFormat of Object.keys(configs).filter(type => type !== format)) {
+            const otherId = await save(otherFormat);
+            const output = await render(otherId);
+            expect(output).toContain('Node');
+            expect(output).not.toContain(configs[otherFormat][1]);
+            if (format === 'singbox') expect(JSON.parse(output).dns.servers).toBeDefined();
+            if (format === 'clash') expect(output).toContain('log-level: info');
+            if (format === 'surge') expect(output).toContain('test-timeout = 5');
+        }
+    });
 });
