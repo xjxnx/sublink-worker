@@ -5,6 +5,8 @@
 
 export const CUSTOM_RULES = [];
 
+const STREAMING_SITE_RULES = ['netflix', 'hulu', 'disney', 'hbo', 'amazon', 'bahamut', 'spotify'];
+
 export const UNIFIED_RULES = [
 	{
 		name: 'Ad Block',
@@ -69,7 +71,8 @@ export const UNIFIED_RULES = [
 	},
 	{
 		name: 'Streaming',
-		site_rules: ['netflix', 'hulu', 'disney', 'hbo', 'amazon', 'bahamut', 'spotify'],
+		site_rules: STREAMING_SITE_RULES,
+		clash_site_rules: STREAMING_SITE_RULES.map(site => site === 'amazon' ? 'primevideo' : site),
 		ip_rules: ['netflix']
 	},
 	{

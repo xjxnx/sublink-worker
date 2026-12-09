@@ -3,7 +3,7 @@
  * Functions for generating rules and rule sets
  */
 
-import { UNIFIED_RULES, RULE_OPTIONS, PREDEFINED_RULE_SETS, SITE_RULE_SETS, IP_RULE_SETS } from './rules.js';
+import { UNIFIED_RULES, RULE_OPTIONS, PREDEFINED_RULE_SETS, SITE_RULE_SETS, IP_RULE_SETS, CLASH_SITE_RULE_SETS } from './rules.js';
 import { SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL, CLASH_SITE_RULE_SET_BASE_URL, CLASH_IP_RULE_SET_BASE_URL } from './ruleUrls.js';
 
 function toStringArray(value) {
@@ -26,7 +26,7 @@ function sanitizeRuleIds(values) {
 	return toStringArray(values).filter(value => SAFE_RULE_ID_RE.test(value));
 }
 
-function resolveSelectedRuleDefinitions(selectedRules) {
+function resolveSelectedRuleDefinitions(selectedRules, ruleDefinitions = UNIFIED_RULES) {
 	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
 		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
 	}
@@ -34,23 +34,47 @@ function resolveSelectedRuleDefinitions(selectedRules) {
 		selectedRules = PREDEFINED_RULE_SETS.minimal;
 	}
 	const selected = new Set(selectedRules);
-	return UNIFIED_RULES.flatMap(rule => {
+	return ruleDefinitions.flatMap(rule => {
 		// A category selection takes precedence over stale or conflicting child selections.
 		if (selected.has(rule.name)) return [rule];
 		return (RULE_OPTIONS[rule.name] || []).filter(option => selected.has(option.name));
 	});
 }
 
-const STEAM_CN_PROVIDER = 'steam-cn';
+// First-match routing needs service-specific domains before broad vendor and region sets.
+const CLASH_DOMAIN_ORDER = new Map([
+	'Private', 'Ad Block',
+	'AI Services', 'Bilibili', 'Youtube', 'Google', 'Telegram', 'Github',
+	'Social Media', 'Streaming', 'Gaming', 'Education', 'Financial', 'Cryptocurrency',
+	'Cloud Services', 'Microsoft', 'Apple', 'Location:CN', 'Non-China'
+].map((name, index) => [name, index]));
+
+const CLASH_RULE_DEFINITIONS = [...UNIFIED_RULES].sort((a, b) => {
+	const order = rule => CLASH_DOMAIN_ORDER.get(rule.name) ?? CLASH_DOMAIN_ORDER.size;
+	return order(a) - order(b);
+});
+
+const CLASH_CHINA_EXCEPTIONS = new Map([
+	['steam', 'steam-cn'],
+	['microsoft', 'microsoft-cn'],
+	['apple', 'apple-cn']
+]);
+const CLASH_SITE_SOURCES = new Map([
+	['steam-cn', 'steam@cn'],
+	['microsoft-cn', 'microsoft@cn'],
+	['apple-cn', 'apple-cn']
+]);
 
 function resolveClashRuleDefinitions(selectedRules) {
-	return resolveSelectedRuleDefinitions(selectedRules).flatMap(rule => {
-		const clashRule = { ...rule, site_rules: rule.clash_site_rules ?? rule.site_rules };
-		if (!clashRule.site_rules.includes('steam')) return [clashRule];
+	return resolveSelectedRuleDefinitions(selectedRules, CLASH_RULE_DEFINITIONS)
+		.flatMap(rule => {
+			const siteRules = rule.clash_site_rules ?? rule.site_rules;
+			const chinaExceptions = siteRules.map(site => CLASH_CHINA_EXCEPTIONS.get(site)).filter(Boolean);
+			const clashRule = { ...rule, site_rules: siteRules };
+			if (chinaExceptions.length === 0) return [clashRule];
 
-		// The broader Steam rules would otherwise catch China download traffic first.
-		return [{ name: 'Location:CN', site_rules: [STEAM_CN_PROVIDER], ip_rules: [] }, clashRule];
-	});
+			return [{ name: 'Location:CN', site_rules: chinaExceptions, ip_rules: [] }, clashRule];
+		});
 }
 
 // Helper function to get outbounds based on selected rule names
@@ -82,7 +106,8 @@ export function generateRules(selectedRules = [], customRules = [], { clash = fa
 			ip_cidr: toStringArray(rule.ip_cidr),
 			src_ip_cidr: toStringArray(rule.src_ip_cidr),
 			protocol: toStringArray(rule.protocol),
-			outbound: rule.name
+			outbound: rule.name,
+			...(clash && { custom: true })
 		});
 	});
 
@@ -158,15 +183,28 @@ export function generateRuleSets(selectedRules = [], customRules = [], { dnsSite
 	return { site_rule_sets, ip_rule_sets };
 }
 
-// Generate rule sets for Clash using .mrs format
 export function generateClashRuleSets(selectedRules = [], customRules = [], useMrs = true, { dnsSiteRules = [] } = {}) {
 	const ruleDefinitions = resolveClashRuleDefinitions(selectedRules);
-
-	// Determine format based on client compatibility
 	const format = useMrs ? 'mrs' : 'yaml';
-	const ext = useMrs ? '.mrs' : '.yaml';
+	const ext = `.${format}`;
+	const defaults = { type: 'http', format, interval: 86400 };
 
-	const siteRuleSets = new Set(sanitizeRuleIds(dnsSiteRules));
+	const createSiteProvider = name => ({
+		...defaults,
+		behavior: 'domain',
+		url: `${CLASH_SITE_RULE_SET_BASE_URL}${CLASH_SITE_SOURCES.get(name) ?? name}${ext}`,
+		path: `./ruleset/${name}${ext}`
+	});
+	const createIpProvider = name => ({
+		...defaults,
+		behavior: 'ipcidr',
+		url: `${CLASH_IP_RULE_SET_BASE_URL}${name}${ext}`,
+		path: `./ruleset/${name}-ip${ext}`
+	});
+
+	const siteRuleSets = new Set(sanitizeRuleIds(dnsSiteRules).filter(name =>
+		Object.hasOwn(CLASH_SITE_RULE_SETS, name) || Object.hasOwn(SITE_RULE_SETS, name) || CLASH_SITE_SOURCES.has(name)
+	));
 	const ipRuleSets = new Set();
 
 	ruleDefinitions.forEach(rule => {
@@ -174,70 +212,13 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 		rule.ip_rules.forEach(ipRule => ipRuleSets.add(ipRule));
 	});
 
-	const site_rule_providers = {};
-	const ip_rule_providers = {};
-
-	Array.from(siteRuleSets).forEach(rule => {
-		const source = rule === STEAM_CN_PROVIDER ? 'steam@cn' : rule;
-		site_rule_providers[rule] = {
-			type: 'http',
-			format: format,
-			behavior: 'domain',
-			url: `${CLASH_SITE_RULE_SET_BASE_URL}${source}${ext}`,
-			path: `./ruleset/${rule}${ext}`,
-			interval: 86400
-		};
-	});
-
-	Array.from(ipRuleSets).forEach(rule => {
-		ip_rule_providers[`${rule}-ip`] = {
-			type: 'http',
-			format: format,
-			behavior: 'ipcidr',
-			url: `${CLASH_IP_RULE_SET_BASE_URL}${rule}${ext}`,
-			path: `./ruleset/${rule}-ip${ext}`,
-			interval: 86400
-		};
-	});
-
-	// Add Non-China rule set if not included
-	if (!ruleDefinitions.some(rule => rule.name === 'Non-China')) {
-		site_rule_providers['geolocation-!cn'] = {
-			type: 'http',
-			format: format,
-			behavior: 'domain',
-			url: `${CLASH_SITE_RULE_SET_BASE_URL}geolocation-!cn${ext}`,
-			path: `./ruleset/geolocation-!cn${ext}`,
-			interval: 86400
-		};
+	for (const rule of customRules ?? []) {
+		for (const site of sanitizeRuleIds(rule.site)) siteRuleSets.add(site);
+		for (const ip of sanitizeRuleIds(rule.ip)) ipRuleSets.add(ip);
 	}
 
-	// Add custom rules
-	if (customRules) {
-		customRules.forEach(rule => {
-			sanitizeRuleIds(rule.site).forEach(site => {
-				if (site === STEAM_CN_PROVIDER && siteRuleSets.has(site)) return;
-				site_rule_providers[site] = {
-					type: 'http',
-					format: format,
-					behavior: 'domain',
-					url: `${CLASH_SITE_RULE_SET_BASE_URL}${site}${ext}`,
-					path: `./ruleset/${site}${ext}`,
-					interval: 86400
-				};
-			});
-			sanitizeRuleIds(rule.ip).forEach(ip => {
-				ip_rule_providers[`${ip}-ip`] = {
-					type: 'http',
-					format: format,
-					behavior: 'ipcidr',
-					url: `${CLASH_IP_RULE_SET_BASE_URL}${ip}${ext}`,
-					path: `./ruleset/${ip}-ip${ext}`,
-					interval: 86400
-				};
-			});
-		});
-	}
-
-	return { site_rule_providers, ip_rule_providers };
+	return {
+		site_rule_providers: Object.fromEntries(Array.from(siteRuleSets, name => [name, createSiteProvider(name)])),
+		ip_rule_providers: Object.fromEntries(Array.from(ipRuleSets, name => [`${name}-ip`, createIpProvider(name)]))
+	};
 }

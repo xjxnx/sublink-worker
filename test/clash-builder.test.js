@@ -31,6 +31,45 @@ describe('Clash Builder Tests', () => {
     });
   });
 
+  it('compresses rule providers without changing their parsed values', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const customRules = [{ name: 'Custom', site: ['true'], ip: ['example'] }];
+    const builder = new ClashConfigBuilder(input, 'comprehensive', customRules, null, 'en-US', 'mihomo/1.19.0');
+    const output = await builder.build();
+    const config = yaml.load(output);
+
+    expect(output).toContain('rule-anchor:\n');
+    expect(output).toContain('<<: *rule-domain');
+    expect(output).toContain('<<: *rule-ipcidr');
+    expect(output.match(/^ +interval: 86400$/gm)).toHaveLength(1);
+    expect(config['rule-providers']).toStrictEqual(builder.config['rule-providers']);
+    expect(config['rule-providers'].true).toMatchObject({ behavior: 'domain', path: './ruleset/true.mrs' });
+    expect(config['rule-providers']['example-ip']).toMatchObject({ behavior: 'ipcidr', path: './ruleset/example-ip.mrs' });
+  });
+
+  it('preserves an existing rule-anchor key in the base config', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const baseConfig = { 'rule-anchor': { custom: { interval: 60 } } };
+    const builder = new ClashConfigBuilder(input, 'minimal', [], baseConfig, 'en-US', 'mihomo/1.19.0');
+    const config = yaml.load(await builder.build());
+
+    expect(config['rule-anchor']).toStrictEqual(baseConfig['rule-anchor']);
+    expect(config['rule-anchor-sublink'].common.interval).toBe(86400);
+    expect(config['rule-providers']).toStrictEqual(builder.config['rule-providers']);
+  });
+
+  it.each([['Clash/1.18.0', 'yaml'], ['Stash/2.4.0', 'mrs']])(
+    'keeps rule providers expanded for %s', async (userAgent, format) => {
+      const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+      const builder = new ClashConfigBuilder(input, 'minimal', [], null, 'en-US', userAgent);
+      const output = await builder.build();
+      const config = yaml.load(output);
+
+      expect(config).not.toHaveProperty('rule-anchor');
+      expect(config['rule-providers'].private).toMatchObject({ type: 'http', format, behavior: 'domain', interval: 86400 });
+    }
+  );
+
   it('includes the DNS domain providers even when the corresponding routing rules are disabled', async () => {
     const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
     const builder = new ClashConfigBuilder(input, ['Youtube'], [], null, 'zh-CN', 'mihomo/1.19.0');
@@ -200,7 +239,7 @@ proxies:
   });
 
   it.each([true, false])(
-    'moves only AWS and Azure ahead of the Microsoft rule when selected: %s',
+    'keeps custom rules first and groups cloud rules ahead of vendor rules with Microsoft selected: %s',
     async includeMicrosoft => {
       const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
       const selected = ['Private', 'Youtube', 'Apple', 'Cloud Services'];
@@ -211,18 +250,23 @@ proxies:
 
       const privateName = t('outboundNames.Private');
       const cloudName = t('outboundNames.Cloud Services');
-      const cloudRules = [`RULE-SET,aws,${cloudName}`, `RULE-SET,azure,${cloudName}`];
+      const chinaName = t('outboundNames.Location:CN');
       expect(config.rules).toEqual([
         `RULE-SET,private,${privateName}`,
         `RULE-SET,private-ip,${privateName},no-resolve`,
         'RULE-SET,aws,Custom',
         `RULE-SET,youtube,${t('outboundNames.Youtube')}`,
-        ...(includeMicrosoft ? [...cloudRules, `RULE-SET,microsoft,${t('outboundNames.Microsoft')}`] : []),
-        `RULE-SET,apple,${t('outboundNames.Apple')}`,
-        ...(includeMicrosoft ? [] : cloudRules),
+        `RULE-SET,aws,${cloudName}`,
+        `RULE-SET,azure,${cloudName}`,
         `RULE-SET,digitalocean,${cloudName}`,
         `RULE-SET,heroku,${cloudName}`,
         `RULE-SET,dropbox,${cloudName}`,
+        ...(includeMicrosoft ? [
+          `RULE-SET,microsoft-cn,${chinaName}`,
+          `RULE-SET,microsoft,${t('outboundNames.Microsoft')}`
+        ] : []),
+        `RULE-SET,apple-cn,${chinaName}`,
+        `RULE-SET,apple,${t('outboundNames.Apple')}`,
         `MATCH,${t('outboundNames.Fall Back')}`
       ]);
     }
@@ -231,7 +275,7 @@ proxies:
   it.each([
     ['Gaming', 'mihomo/1.19.0', 'mrs'],
     ['Gaming:steam', 'Clash/1.18.0', 'yaml']
-  ])('routes Steam China before %s with a %s client', async (selected, userAgent, format) => {
+  ])('prioritizes Steam China and defaults %s to Node Select with a %s client', async (selected, userAgent, format) => {
     const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
     const config = yaml.load(await new ClashConfigBuilder(input, [selected], [], null, 'zh-CN', userAgent).build());
     const chinaName = t('outboundNames.Location:CN');
@@ -244,7 +288,10 @@ proxies:
       interval: 86400
     });
     expect(config['proxy-groups'].find(group => group.name === chinaName)?.proxies[0]).toBe('DIRECT');
-    const steamIndex = config.rules.indexOf(`RULE-SET,steam,${t(`outboundNames.${selected}`)}`);
+    const steamGroupName = t(`outboundNames.${selected}`);
+    const steamGroup = config['proxy-groups'].find(group => group.name === steamGroupName);
+    expect(steamGroup?.proxies[0]).toBe(t('outboundNames.Node Select'));
+    const steamIndex = config.rules.indexOf(`RULE-SET,steam,${steamGroupName}`);
     expect(steamIndex).toBeGreaterThan(0);
     expect(config.rules[steamIndex - 1]).toBe(`RULE-SET,steam-cn,${chinaName}`);
   });
@@ -262,9 +309,9 @@ proxies:
       const telegram = t('outboundNames.Telegram');
       const chinaSite = `RULE-SET,cn,${china}`;
       expect(rules).toEqual([
-        ...(includeNonChina ? [] : [chinaSite]),
         `RULE-SET,telegram,${telegram}`,
-        ...(includeNonChina ? [chinaSite, `RULE-SET,geolocation-!cn,${t('outboundNames.Non-China')}`] : []),
+        chinaSite,
+        ...(includeNonChina ? [`RULE-SET,geolocation-!cn,${t('outboundNames.Non-China')}`] : []),
         `RULE-SET,telegram-ip,${telegram},no-resolve`,
         'IP-CIDR,192.0.2.0/24,Custom,no-resolve',
         `RULE-SET,cn-ip,${china}`,
@@ -273,13 +320,96 @@ proxies:
     }
   );
 
+  it.each([['mihomo/1.19.0', 'mrs'], ['Clash/1.18.0', 'yaml']])(
+    'emits all comprehensive rules in priority order for %s', async (userAgent, format) => {
+      const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+      const builder = new ClashConfigBuilder(input, 'comprehensive', [], null, 'zh-CN', userAgent);
+      const config = yaml.load(await builder.build());
+      const expected = [
+        ['Private', ['private', 'private-ip']],
+        ['Ad Block', ['category-ads-all']],
+        ['AI Services', ['category-ai-!cn']],
+        ['Bilibili', ['bilibili']],
+        ['Youtube', ['youtube']],
+        ['Google', ['google']],
+        ['Telegram', ['telegram']],
+        ['Github', ['github', 'gitlab']],
+        ['Social Media', ['facebook', 'instagram', 'twitter', 'tiktok', 'linkedin', 'line', 'whatsapp']],
+        ['Streaming', ['netflix', 'hulu', 'disney', 'hbo', 'primevideo', 'bahamut', 'spotify']],
+        ['Location:CN', ['steam-cn']],
+        ['Gaming', ['steam', 'epicgames', 'ea', 'ubisoft', 'blizzard']],
+        ['Education', ['coursera', 'edx', 'udemy', 'khanacademy', 'category-scholar-!cn']],
+        ['Financial', ['paypal', 'visa', 'mastercard', 'stripe', 'wise']],
+        ['Cryptocurrency', ['okx', 'binance', 'gateio', 'kraken']],
+        ['Cloud Services', ['aws', 'azure', 'digitalocean', 'heroku', 'dropbox']],
+        ['Location:CN', ['microsoft-cn']],
+        ['Microsoft', ['microsoft']],
+        ['Location:CN', ['apple-cn']],
+        ['Apple', ['apple']],
+        ['Location:CN', ['cn']],
+        ['Non-China', ['geolocation-!cn']],
+        ['Telegram', ['telegram-ip']],
+        ['Google', ['google-ip']],
+        ['Social Media', ['twitter-ip']],
+        ['Streaming', ['netflix-ip']],
+        ['Location:CN', ['cn-ip']]
+      ];
+      const expectedRules = expected.flatMap(([outbound, providers]) => providers.map(provider => {
+        const noResolve = provider.endsWith('-ip') && provider !== 'cn-ip';
+        expect(config['rule-providers'][provider]?.format).toBe(format);
+        return `RULE-SET,${provider},${t(`outboundNames.${outbound}`)}${noResolve ? ',no-resolve' : ''}`;
+      }));
+      expect(config.rules).toEqual([...expectedRules, `MATCH,${t('outboundNames.Fall Back')}`]);
+      expect(config['rule-providers']['microsoft-cn'].url).toContain(`/microsoft@cn.${format}`);
+      expect(config['rule-providers']['apple-cn'].url).toContain(`/apple-cn.${format}`);
+      expect(config['rule-providers'].primevideo.url).toContain(`/primevideo.${format}`);
+      expect(config['rule-providers']).not.toHaveProperty('amazon');
+      for (const [outbound, first] of [['Apple', t('outboundNames.Node Select')], ['Microsoft', t('outboundNames.Node Select')], ['Location:CN', 'DIRECT']]) {
+        const group = config['proxy-groups'].find(item => item.name === t(`outboundNames.${outbound}`));
+        expect(group?.proxies[0]).toBe(first);
+      }
+    }
+  );
+
+  it('filters the comprehensive rules and providers without reordering them', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const build = async selected => yaml.load(await new ClashConfigBuilder(input, selected, [], null, 'zh-CN', 'mihomo').build());
+    const comprehensive = await build('comprehensive');
+    const selection = ['Telegram', 'Cloud Services', 'Private', 'Location:CN', 'Youtube', 'Google'];
+    const custom = await build(selection);
+    const targets = new Set([...selection, 'Fall Back'].map(name => t(`outboundNames.${name}`)));
+    const expectedRules = comprehensive.rules.filter(line => targets.has(line.split(',')[line.startsWith('MATCH,') ? 1 : 2]));
+    const referencedProviders = new Set(expectedRules.filter(line => line.startsWith('RULE-SET,')).map(line => line.split(',')[1]));
+    // Domestic exceptions share a group with CN, but belong to their respective vendor selections.
+    for (const name of ['steam-cn', 'apple-cn', 'microsoft-cn']) referencedProviders.delete(name);
+
+    expect(custom.rules).toEqual(expectedRules.filter(line => !/^RULE-SET,(steam|apple|microsoft)-cn,/.test(line)));
+    expect(Object.entries(custom['rule-providers'])).toEqual(Object.entries(comprehensive['rule-providers'])
+      .filter(([name]) => referencedProviders.has(name)));
+    expect(custom['rule-anchor']).toEqual(comprehensive['rule-anchor']);
+  });
+
+  it('keeps a provider referenced by DNS without adding its routing rule', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const baseConfig = { dns: { 'nameserver-policy': { 'rule-set:cn,geolocation-!cn,github': 'https://dns.google/dns-query' } } };
+    const builder = new ClashConfigBuilder(input, ['Youtube'], [], baseConfig, 'zh-CN', 'mihomo');
+    const config = yaml.load(await builder.build());
+
+    expect(Object.keys(config['rule-providers'])).toEqual(['cn', 'geolocation-!cn', 'github', 'youtube']);
+    expect(config.rules).toEqual([
+      `RULE-SET,youtube,${t('outboundNames.Youtube')}`,
+      `MATCH,${t('outboundNames.Fall Back')}`
+    ]);
+    expect(Object.keys(config['rule-anchor'])).toEqual(['common', 'domain']);
+  });
+
   it('should put DIRECT first in groups that default to a direct connection', async () => {
     const input = `
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#HK-Node-1
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:444#US-Node-1
     `;
 
-    const directRules = ['Private', 'Location:CN', 'Bilibili', 'Apple', 'Microsoft'];
+    const directRules = ['Private', 'Location:CN', 'Bilibili'];
     const builder = new ClashConfigBuilder(input, [...directRules, 'Non-China'], [], null, 'zh-CN', 'test-agent');
     const yamlText = await builder.build();
     const built = yaml.load(yamlText);

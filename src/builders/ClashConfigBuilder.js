@@ -112,8 +112,32 @@ function dumpProxyEntry(proxy) {
     return yaml.dump(proxy, { flowLevel: 0, lineWidth: -1 }).trim();
 }
 
+function dumpRuleProvidersWithAnchors(providers, anchorKey) {
+    const entries = Object.entries(providers);
+    const { type, format, interval } = entries[0][1];
+    const defaults = { type, format, interval };
+    const behaviors = new Set(entries.map(([, provider]) => provider.behavior));
+
+    // js-yaml quotes merge keys and aliases supplied as plain strings.
+    let out = `${anchorKey}:\n  common: &rule-common\n`;
+    out += yaml.dump(defaults).replace(/^(?=.)/gm, '    ');
+    for (const behavior of behaviors) {
+        out += `  ${behavior}: &rule-${behavior}\n    <<: *rule-common\n    behavior: ${behavior}\n`;
+    }
+
+    out += 'rule-providers:\n';
+    for (const [name, { behavior, ...fields }] of entries) {
+        for (const [key, value] of Object.entries(defaults)) {
+            if (fields[key] === value) delete fields[key];
+        }
+        out += yaml.dump({ [name]: fields }, { lineWidth: -1 }).replace(/^(?=.)/gm, '  ');
+        out += `    <<: *rule-${behavior}\n`;
+    }
+    return out;
+}
+
 // Serialize config with explicit key ordering and one-line flow-style proxies.
-function dumpClashConfig(config) {
+function dumpClashConfig(config, useRuleAnchors) {
     const orderedKeys = [
         ...CLASH_KEY_ORDER.filter(key => key in config),
         ...Object.keys(config).filter(key => !CLASH_KEY_ORDER.includes(key))
@@ -121,7 +145,11 @@ function dumpClashConfig(config) {
     let out = '';
     for (const key of orderedKeys) {
         const value = config[key];
-        if (key === 'proxies') {
+        if (key === 'rule-providers' && useRuleAnchors && Object.keys(value).length > 0) {
+            let anchorKey = 'rule-anchor';
+            while (Object.hasOwn(config, anchorKey)) anchorKey += '-sublink';
+            out += dumpRuleProvidersWithAnchors(value, anchorKey);
+        } else if (key === 'proxies') {
             if (!Array.isArray(value) || value.length === 0) {
                 out += 'proxies: []\n';
             } else {
@@ -606,8 +634,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     let proxies = rejectByDefault
                         ? ['REJECT', 'DIRECT', nodeSelectName]
                         : this.buildSelectGroupMembers(proxyList);
-                    // For rules that should default to DIRECT, move DIRECT to the front
-                    if (DIRECT_DEFAULT_RULES.has(outbound)) {
+                    // Domestic Apple and Microsoft traffic is already handled by the China exceptions.
+                    if (DIRECT_DEFAULT_RULES.has(outbound) && outbound !== 'Apple' && outbound !== 'Microsoft') {
                         proxies = ['DIRECT', ...proxies.filter(p => p !== 'DIRECT')];
                     }
                     const group = {
@@ -851,15 +879,23 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         const rules = this.generateRules();
         const useMrs = supportsMrsFormat(this.userAgent);
         const dns = this.config.dns;
+        // DNS can still depend on a provider whose routing category is disabled.
         const fakeIpFilters = Array.isArray(dns?.['fake-ip-filter']) ? dns['fake-ip-filter'] : [];
-        const nameserverPolicy = dns?.['nameserver-policy'] ?? {};
-        // DNS can reference domain providers independently of traffic routing selections.
-        const dnsSiteRules = ['private', 'cn'].filter(rule => {
-            const reference = `rule-set:${rule}`;
-            return fakeIpFilters.includes(reference) || Object.hasOwn(nameserverPolicy, reference);
-        });
+        const policyKeys = ['nameserver-policy', 'proxy-server-nameserver-policy']
+            .flatMap(key => Object.keys(dns?.[key] ?? {}));
+        const domains = dns?.['fake-ip-filter-mode'] === 'rule' ? policyKeys : [...fakeIpFilters, ...policyKeys];
+        const dnsReferences = domains
+            .filter(reference => typeof reference === 'string' && /^rule-set:/i.test(reference))
+            .flatMap(reference => reference.slice('rule-set:'.length).split(',').map(name => name.trim()));
+        if (dns?.['fake-ip-filter-mode'] === 'rule') {
+            for (const filter of fakeIpFilters) {
+                if (typeof filter !== 'string') continue;
+                const [type, provider] = filter.split(',').map(part => part.trim());
+                if (type === 'RULE-SET' && provider) dnsReferences.push(provider);
+            }
+        }
         const { site_rule_providers, ip_rule_providers } = generateClashRuleSets(
-            this.selectedRules, this.customRules, useMrs, { dnsSiteRules }
+            this.selectedRules, this.customRules, useMrs, { dnsSiteRules: dnsReferences }
         );
         this.config['rule-providers'] = {
             ...site_rule_providers,
@@ -943,6 +979,6 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
 
         appendMultiPortListeners(this.config, this.multiPortOptions);
 
-        return dumpClashConfig(this.config);
+        return dumpClashConfig(this.config, useMrs && !this.isStashClient());
     }
 }

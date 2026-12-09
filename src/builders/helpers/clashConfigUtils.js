@@ -1,95 +1,56 @@
+const CLASH_IP_ORDER = new Map(['telegram', 'google', 'twitter', 'netflix']
+    .map((name, index) => [name, index]));
+
 export function emitClashRules(rules = [], translator) {
     if (!translator) {
         throw new Error('emitClashRules requires a translator function');
     }
-    const results = [];
 
-    rules
-        .filter(rule => Array.isArray(rule.src_ip_cidr) && rule.src_ip_cidr.length > 0)
-        .forEach(rule => {
-            rule.src_ip_cidr.forEach(cidr => {
-                if (!cidr) return;
-                results.push(`SRC-IP-CIDR,${cidr},${translator('outboundNames.' + rule.outbound)}`);
-            });
-        });
-    rules
-        .filter(rule => Array.isArray(rule.domain_suffix) && rule.domain_suffix.length > 0)
-        .forEach(rule => {
-            rule.domain_suffix.forEach(suffix => {
-                results.push(`DOMAIN-SUFFIX,${suffix},${translator('outboundNames.' + rule.outbound)}`);
-            });
-        });
+    const privateRules = [];
+    const sourceRules = [];
+    const domainSuffixRules = [];
+    const domainKeywordRules = [];
+    const siteRules = [];
+    const ipRules = [];
+    const cidrRules = [];
+    const chinaIpRules = [];
 
-    rules
-        .filter(rule => Array.isArray(rule.domain_keyword) && rule.domain_keyword.length > 0)
-        .forEach(rule => {
-            rule.domain_keyword.forEach(keyword => {
-                results.push(`DOMAIN-KEYWORD,${keyword},${translator('outboundNames.' + rule.outbound)}`);
-            });
-        });
-
-    rules
-        .filter(rule => Array.isArray(rule.site_rules) && rule.site_rules[0])
-        .forEach(rule => {
-            rule.site_rules.forEach(site => {
-                results.push(`RULE-SET,${site},${translator('outboundNames.' + rule.outbound)}`);
-            });
-        });
-
-    rules
-        .filter(rule => Array.isArray(rule.ip_rules) && rule.ip_rules[0])
-        .forEach(rule => {
-            rule.ip_rules.forEach(ip => {
-                // The China IP fallback can classify domains missed by domain rules.
-                const shouldResolve = ip === 'cn' && rule.outbound === 'Location:CN';
-                const target = translator('outboundNames.' + rule.outbound);
-                results.push(`RULE-SET,${ip}-ip,${target}${shouldResolve ? '' : ',no-resolve'}`);
-            });
-        });
-
-    rules
-        .filter(rule => Array.isArray(rule.ip_cidr) && rule.ip_cidr.length > 0)
-        .forEach(rule => {
-            rule.ip_cidr.forEach(cidr => {
-                results.push(`IP-CIDR,${cidr},${translator('outboundNames.' + rule.outbound)},no-resolve`);
-            });
-        });
-
-    // Keep local destinations ahead of custom and broader routing rules.
-    const privateName = translator('outboundNames.Private');
-    const privateRules = [
-        `RULE-SET,private,${privateName}`,
-        `RULE-SET,private-ip,${privateName},no-resolve`
-    ].filter(rule => results.includes(rule));
-    const orderedRules = [...privateRules, ...results.filter(rule => !privateRules.includes(rule))];
-
-    // Match service-specific rules before the broad China domain and IP rules.
-    const chinaName = translator('outboundNames.Location:CN');
-    const chinaSiteIndex = orderedRules.indexOf(`RULE-SET,cn,${chinaName}`);
-    const nonChinaRule = `RULE-SET,geolocation-!cn,${translator('outboundNames.Non-China')}`;
-    if (chinaSiteIndex !== -1 && orderedRules.includes(nonChinaRule)) {
-        const [chinaSiteRule] = orderedRules.splice(chinaSiteIndex, 1);
-        orderedRules.splice(orderedRules.indexOf(nonChinaRule), 0, chinaSiteRule);
-    }
-    const chinaIpIndex = orderedRules.indexOf(`RULE-SET,cn-ip,${chinaName}`);
-    if (chinaIpIndex !== -1) {
-        const [chinaIpRule] = orderedRules.splice(chinaIpIndex, 1);
-        orderedRules.push(chinaIpRule);
+    for (const rule of rules) {
+        const target = translator('outboundNames.' + rule.outbound);
+        for (const cidr of rule.src_ip_cidr ?? []) {
+            if (cidr) sourceRules.push(`SRC-IP-CIDR,${cidr},${target}`);
+        }
+        for (const suffix of rule.domain_suffix ?? []) {
+            domainSuffixRules.push(`DOMAIN-SUFFIX,${suffix},${target}`);
+        }
+        for (const keyword of rule.domain_keyword ?? []) {
+            domainKeywordRules.push(`DOMAIN-KEYWORD,${keyword},${target}`);
+        }
+        for (const site of rule.site_rules ?? []) {
+            const bucket = !rule.custom && rule.outbound === 'Private' && site === 'private' ? privateRules : siteRules;
+            bucket.push(`RULE-SET,${site},${target}`);
+        }
+        for (const ip of rule.ip_rules ?? []) {
+            const line = `RULE-SET,${ip}-ip,${target}`;
+            if (!rule.custom && rule.outbound === 'Private' && ip === 'private') {
+                privateRules.push(`${line},no-resolve`);
+            } else if (!rule.custom && rule.outbound === 'Location:CN' && ip === 'cn') {
+                // The final China IP rule can classify domains missed by domain rules.
+                chinaIpRules.push(line);
+            } else {
+                const priority = rule.custom ? -1 : CLASH_IP_ORDER.get(ip) ?? CLASH_IP_ORDER.size;
+                ipRules.push({ line: `${line},no-resolve`, priority });
+            }
+        }
+        for (const cidr of rule.ip_cidr ?? []) {
+            cidrRules.push(`IP-CIDR,${cidr},${target},no-resolve`);
+        }
     }
 
-    // The broader Microsoft rule set can shadow service-specific cloud rules.
-    const microsoftName = translator('outboundNames.Microsoft');
-    const microsoftIndex = orderedRules.indexOf(`RULE-SET,microsoft,${microsoftName}`);
-    if (microsoftIndex === -1) return orderedRules;
-
-    const cloudName = translator('outboundNames.Cloud Services');
-    const cloudRules = [`RULE-SET,aws,${cloudName}`, `RULE-SET,azure,${cloudName}`];
-    const laterRules = orderedRules.slice(microsoftIndex + 1);
     return [
-        ...orderedRules.slice(0, microsoftIndex),
-        ...laterRules.filter(rule => cloudRules.includes(rule)),
-        orderedRules[microsoftIndex],
-        ...laterRules.filter(rule => !cloudRules.includes(rule))
+        ...privateRules, ...sourceRules, ...domainSuffixRules, ...domainKeywordRules, ...siteRules,
+        ...ipRules.sort((a, b) => a.priority - b.priority).map(rule => rule.line),
+        ...cidrRules, ...chinaIpRules
     ];
 }
 
