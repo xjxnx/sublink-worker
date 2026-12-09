@@ -249,6 +249,30 @@ proxies:
     expect(config.rules[steamIndex - 1]).toBe(`RULE-SET,steam-cn,${chinaName}`);
   });
 
+  it.each([true, false])(
+    'places China rules by Non-China and MATCH when Non-China is selected: %s',
+    async includeNonChina => {
+      const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+      const selected = ['Location:CN', 'Telegram'];
+      if (includeNonChina) selected.push('Non-China');
+      const customRules = [{ name: 'Custom', ip_cidr: ['192.0.2.0/24'] }];
+      const builder = new ClashConfigBuilder(input, selected, customRules, null, 'zh-CN', 'test-agent');
+      const { rules } = yaml.load(await builder.build());
+      const china = t('outboundNames.Location:CN');
+      const telegram = t('outboundNames.Telegram');
+      const chinaSite = `RULE-SET,cn,${china}`;
+      expect(rules).toEqual([
+        ...(includeNonChina ? [] : [chinaSite]),
+        `RULE-SET,telegram,${telegram}`,
+        ...(includeNonChina ? [chinaSite, `RULE-SET,geolocation-!cn,${t('outboundNames.Non-China')}`] : []),
+        `RULE-SET,telegram-ip,${telegram},no-resolve`,
+        'IP-CIDR,192.0.2.0/24,Custom,no-resolve',
+        `RULE-SET,cn-ip,${china},no-resolve`,
+        `MATCH,${t('outboundNames.Fall Back')}`
+      ]);
+    }
+  );
+
   it('should put DIRECT first in groups that default to a direct connection', async () => {
     const input = `
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#HK-Node-1

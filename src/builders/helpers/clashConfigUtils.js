@@ -60,6 +60,20 @@ export function emitClashRules(rules = [], translator) {
     ].filter(rule => results.includes(rule));
     const orderedRules = [...privateRules, ...results.filter(rule => !privateRules.includes(rule))];
 
+    // Match service-specific rules before the broad China domain and IP rules.
+    const chinaName = translator('outboundNames.Location:CN');
+    const chinaSiteIndex = orderedRules.indexOf(`RULE-SET,cn,${chinaName}`);
+    const nonChinaRule = `RULE-SET,geolocation-!cn,${translator('outboundNames.Non-China')}`;
+    if (chinaSiteIndex !== -1 && orderedRules.includes(nonChinaRule)) {
+        const [chinaSiteRule] = orderedRules.splice(chinaSiteIndex, 1);
+        orderedRules.splice(orderedRules.indexOf(nonChinaRule), 0, chinaSiteRule);
+    }
+    const chinaIpIndex = orderedRules.indexOf(`RULE-SET,cn-ip,${chinaName},no-resolve`);
+    if (chinaIpIndex !== -1) {
+        const [chinaIpRule] = orderedRules.splice(chinaIpIndex, 1);
+        orderedRules.push(chinaIpRule);
+    }
+
     // The broader Microsoft rule set can shadow service-specific cloud rules.
     const microsoftName = translator('outboundNames.Microsoft');
     const microsoftIndex = orderedRules.indexOf(`RULE-SET,microsoft,${microsoftName}`);
