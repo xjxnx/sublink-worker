@@ -40,7 +40,10 @@ export function emitClashRules(rules = [], translator) {
         .filter(rule => Array.isArray(rule.ip_rules) && rule.ip_rules[0])
         .forEach(rule => {
             rule.ip_rules.forEach(ip => {
-                results.push(`RULE-SET,${ip}-ip,${translator('outboundNames.' + rule.outbound)},no-resolve`);
+                // The China IP fallback can classify domains missed by domain rules.
+                const shouldResolve = ip === 'cn' && rule.outbound === 'Location:CN';
+                const target = translator('outboundNames.' + rule.outbound);
+                results.push(`RULE-SET,${ip}-ip,${target}${shouldResolve ? '' : ',no-resolve'}`);
             });
         });
 
@@ -68,7 +71,7 @@ export function emitClashRules(rules = [], translator) {
         const [chinaSiteRule] = orderedRules.splice(chinaSiteIndex, 1);
         orderedRules.splice(orderedRules.indexOf(nonChinaRule), 0, chinaSiteRule);
     }
-    const chinaIpIndex = orderedRules.indexOf(`RULE-SET,cn-ip,${chinaName},no-resolve`);
+    const chinaIpIndex = orderedRules.indexOf(`RULE-SET,cn-ip,${chinaName}`);
     if (chinaIpIndex !== -1) {
         const [chinaIpRule] = orderedRules.splice(chinaIpIndex, 1);
         orderedRules.push(chinaIpRule);

@@ -267,7 +267,7 @@ proxies:
         ...(includeNonChina ? [chinaSite, `RULE-SET,geolocation-!cn,${t('outboundNames.Non-China')}`] : []),
         `RULE-SET,telegram-ip,${telegram},no-resolve`,
         'IP-CIDR,192.0.2.0/24,Custom,no-resolve',
-        `RULE-SET,cn-ip,${china},no-resolve`,
+        `RULE-SET,cn-ip,${china}`,
         `MATCH,${t('outboundNames.Fall Back')}`
       ]);
     }
