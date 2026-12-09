@@ -52,7 +52,28 @@ export function emitClashRules(rules = [], translator) {
             });
         });
 
-    return results;
+    // Keep local destinations ahead of custom and broader routing rules.
+    const privateName = translator('outboundNames.Private');
+    const privateRules = [
+        `RULE-SET,private,${privateName}`,
+        `RULE-SET,private-ip,${privateName},no-resolve`
+    ].filter(rule => results.includes(rule));
+    const orderedRules = [...privateRules, ...results.filter(rule => !privateRules.includes(rule))];
+
+    // The broader Microsoft rule set can shadow service-specific cloud rules.
+    const microsoftName = translator('outboundNames.Microsoft');
+    const microsoftIndex = orderedRules.indexOf(`RULE-SET,microsoft,${microsoftName}`);
+    if (microsoftIndex === -1) return orderedRules;
+
+    const cloudName = translator('outboundNames.Cloud Services');
+    const cloudRules = [`RULE-SET,aws,${cloudName}`, `RULE-SET,azure,${cloudName}`];
+    const laterRules = orderedRules.slice(microsoftIndex + 1);
+    return [
+        ...orderedRules.slice(0, microsoftIndex),
+        ...laterRules.filter(rule => cloudRules.includes(rule)),
+        orderedRules[microsoftIndex],
+        ...laterRules.filter(rule => !cloudRules.includes(rule))
+    ];
 }
 
 const normalize = (s) => typeof s === 'string' ? s.trim() : s;

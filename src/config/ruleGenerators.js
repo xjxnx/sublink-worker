@@ -41,6 +41,18 @@ function resolveSelectedRuleDefinitions(selectedRules) {
 	});
 }
 
+const STEAM_CN_PROVIDER = 'steam-cn';
+
+function resolveClashRuleDefinitions(selectedRules) {
+	return resolveSelectedRuleDefinitions(selectedRules).flatMap(rule => {
+		const clashRule = { ...rule, site_rules: rule.clash_site_rules ?? rule.site_rules };
+		if (!clashRule.site_rules.includes('steam')) return [clashRule];
+
+		// The broader Steam rules would otherwise catch China download traffic first.
+		return [{ name: 'Location:CN', site_rules: [STEAM_CN_PROVIDER], ip_rules: [] }, clashRule];
+	});
+}
+
 // Helper function to get outbounds based on selected rule names
 export function getOutbounds(selectedRuleNames) {
 	if (!Array.isArray(selectedRuleNames) || selectedRuleNames.length === 0) {
@@ -50,8 +62,9 @@ export function getOutbounds(selectedRuleNames) {
 }
 
 // Helper function to generate rules based on selected rule names
-export function generateRules(selectedRules = [], customRules = []) {
-	const rules = resolveSelectedRuleDefinitions(selectedRules).map(rule => ({
+export function generateRules(selectedRules = [], customRules = [], { clash = false } = {}) {
+	const resolveDefinitions = clash ? resolveClashRuleDefinitions : resolveSelectedRuleDefinitions;
+	const rules = resolveDefinitions(selectedRules).map(rule => ({
 		site_rules: rule.site_rules,
 		ip_rules: rule.ip_rules,
 		domain_suffix: rule?.domain_suffix,
@@ -76,7 +89,7 @@ export function generateRules(selectedRules = [], customRules = []) {
 	return rules;
 }
 
-export function generateRuleSets(selectedRules = [], customRules = []) {
+export function generateRuleSets(selectedRules = [], customRules = [], { dnsSiteRules = [] } = {}) {
 	const ruleDefinitions = resolveSelectedRuleDefinitions(selectedRules);
 
 	const siteRuleSets = new Set();
@@ -133,20 +146,27 @@ export function generateRuleSets(selectedRules = [], customRules = []) {
 		});
 	}
 
+	const existingSiteTags = new Set(site_rule_sets.map(ruleSet => ruleSet.tag));
+	for (const tag of sanitizeRuleIds(dnsSiteRules)) {
+		if (existingSiteTags.has(tag)) continue;
+		existingSiteTags.add(tag);
+		site_rule_sets.push({ tag, type: 'remote', format: 'binary', url: `${SITE_RULE_SET_BASE_URL}${tag}.srs` });
+	}
+
 	ruleSets.push(...site_rule_sets, ...ip_rule_sets);
 
 	return { site_rule_sets, ip_rule_sets };
 }
 
 // Generate rule sets for Clash using .mrs format
-export function generateClashRuleSets(selectedRules = [], customRules = [], useMrs = true) {
-	const ruleDefinitions = resolveSelectedRuleDefinitions(selectedRules);
+export function generateClashRuleSets(selectedRules = [], customRules = [], useMrs = true, { dnsSiteRules = [] } = {}) {
+	const ruleDefinitions = resolveClashRuleDefinitions(selectedRules);
 
 	// Determine format based on client compatibility
 	const format = useMrs ? 'mrs' : 'yaml';
 	const ext = useMrs ? '.mrs' : '.yaml';
 
-	const siteRuleSets = new Set();
+	const siteRuleSets = new Set(sanitizeRuleIds(dnsSiteRules));
 	const ipRuleSets = new Set();
 
 	ruleDefinitions.forEach(rule => {
@@ -158,11 +178,12 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 	const ip_rule_providers = {};
 
 	Array.from(siteRuleSets).forEach(rule => {
+		const source = rule === STEAM_CN_PROVIDER ? 'steam@cn' : rule;
 		site_rule_providers[rule] = {
 			type: 'http',
 			format: format,
 			behavior: 'domain',
-			url: `${CLASH_SITE_RULE_SET_BASE_URL}${rule}${ext}`,
+			url: `${CLASH_SITE_RULE_SET_BASE_URL}${source}${ext}`,
 			path: `./ruleset/${rule}${ext}`,
 			interval: 86400
 		};
@@ -195,6 +216,7 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 	if (customRules) {
 		customRules.forEach(rule => {
 			sanitizeRuleIds(rule.site).forEach(site => {
+				if (site === STEAM_CN_PROVIDER && siteRuleSets.has(site)) return;
 				site_rule_providers[site] = {
 					type: 'http',
 					format: format,

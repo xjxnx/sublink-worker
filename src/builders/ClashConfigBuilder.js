@@ -1,5 +1,5 @@
 import yaml from 'js-yaml';
-import { CLASH_CONFIG, generateRules, generateClashRuleSets, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { CLASH_CONFIG, generateRules, generateClashRuleSets, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry, tryDecodeSubscriptionLines } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -196,10 +196,16 @@ function appendMultiPortListeners(config, options) {
 
 export class ClashConfigBuilder extends BaseConfigBuilder {
     constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = true, multiPortOptions = null) {
-        if (!baseConfig) {
-            baseConfig = CLASH_CONFIG;
+        super(inputString, baseConfig || CLASH_CONFIG, lang, userAgent, groupByCountry, includeAutoSelect);
+        if (!baseConfig && !supportsMrsFormat(userAgent)) {
+            // Legacy Clash treats filters as domains and requires scalar nameserver policies.
+            const dns = this.config.dns;
+            dns['fake-ip-filter'] = dns['fake-ip-filter'].filter(pattern => !pattern.startsWith('rule-set:'));
+            delete dns['nameserver-policy'];
+            delete dns['respect-rules'];
+            delete dns['proxy-server-nameserver'];
+            delete dns['direct-nameserver'];
         }
-        super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
         this.selectedRules = selectedRules;
         this.customRules = customRules;
         this.countryGroupNames = [];
@@ -586,12 +592,20 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         });
     }
 
+    getOutboundsList() {
+        return uniqueNames(generateRules(this.selectedRules, [], { clash: true }).map(rule => rule.outbound));
+    }
+
     addOutboundGroups(outbounds, proxyList) {
+        const nodeSelectName = this.t('outboundNames.Node Select');
         outbounds.forEach(outbound => {
-            if (outbound !== this.t('outboundNames.Node Select')) {
+            if (outbound !== nodeSelectName) {
                 const name = this.t(`outboundNames.${outbound}`);
                 if (!this.hasProxyGroup(name)) {
-                    let proxies = this.buildSelectGroupMembers(proxyList);
+                    const rejectByDefault = REJECT_ACTION_RULES.has(outbound);
+                    let proxies = rejectByDefault
+                        ? ['REJECT', 'DIRECT', nodeSelectName]
+                        : this.buildSelectGroupMembers(proxyList);
                     // For rules that should default to DIRECT, move DIRECT to the front
                     if (DIRECT_DEFAULT_RULES.has(outbound)) {
                         proxies = ['DIRECT', ...proxies.filter(p => p !== 'DIRECT')];
@@ -601,8 +615,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                         name,
                         proxies
                     };
-                    // Add 'use' field if we have proxy-providers
-                    const providerNames = this.getAllProviderNames();
+                    // Provider nodes are selectable through Node Select in reject-first groups.
+                    const providerNames = rejectByDefault ? [] : this.getAllProviderNames();
                     if (providerNames.length > 0) {
                         group.use = providerNames;
                     }
@@ -830,13 +844,23 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
 
     // 生成规则
     generateRules() {
-        return generateRules(this.selectedRules, this.customRules);
+        return generateRules(this.selectedRules, this.customRules, { clash: true });
     }
 
     formatConfig() {
         const rules = this.generateRules();
         const useMrs = supportsMrsFormat(this.userAgent);
-        const { site_rule_providers, ip_rule_providers } = generateClashRuleSets(this.selectedRules, this.customRules, useMrs);
+        const dns = this.config.dns;
+        const fakeIpFilters = Array.isArray(dns?.['fake-ip-filter']) ? dns['fake-ip-filter'] : [];
+        const nameserverPolicy = dns?.['nameserver-policy'] ?? {};
+        // DNS can reference domain providers independently of traffic routing selections.
+        const dnsSiteRules = ['private', 'cn'].filter(rule => {
+            const reference = `rule-set:${rule}`;
+            return fakeIpFilters.includes(reference) || Object.hasOwn(nameserverPolicy, reference);
+        });
+        const { site_rule_providers, ip_rule_providers } = generateClashRuleSets(
+            this.selectedRules, this.customRules, useMrs, { dnsSiteRules }
+        );
         this.config['rule-providers'] = {
             ...site_rule_providers,
             ...ip_rule_providers

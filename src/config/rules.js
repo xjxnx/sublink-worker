@@ -34,6 +34,7 @@ export const UNIFIED_RULES = [
 	{
 		name: 'Private',
 		site_rules: [],
+		clash_site_rules: ['private'],
 		ip_rules: ['private']
 	},
 	{
@@ -119,7 +120,7 @@ export const RULE_OPTIONS_BY_NAME = Object.fromEntries(Object.values(RULE_OPTION
 	.flat().map(option => [option.name, option]));
 
 // Rule names that should default to DIRECT instead of Node Select
-export const DIRECT_DEFAULT_RULES = new Set(['Private', 'Location:CN']);
+export const DIRECT_DEFAULT_RULES = new Set(['Private', 'Location:CN', 'Bilibili', 'Apple', 'Microsoft']);
 export const REJECT_ACTION_RULES = new Set(['Ad Block']);
 
 export const PREDEFINED_RULE_SETS = {
@@ -145,7 +146,7 @@ export const IP_RULE_SETS = UNIFIED_RULES.reduce((acc, rule) => {
 
 // Generate CLASH_SITE_RULE_SETS and CLASH_IP_RULE_SETS for .mrs format
 export const CLASH_SITE_RULE_SETS = UNIFIED_RULES.reduce((acc, rule) => {
-	rule.site_rules.forEach(site_rule => {
+	(rule.clash_site_rules ?? rule.site_rules).forEach(site_rule => {
 		acc[site_rule] = `${site_rule}.mrs`;
 	});
 	return acc;

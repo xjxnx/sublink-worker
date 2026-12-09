@@ -1,5 +1,5 @@
 
-import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
+import { SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateRuleSets, generateRules, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -14,7 +14,8 @@ const ANYTLS_OPTION_KEYS = {
 
 export class SingboxConfigBuilder extends BaseConfigBuilder {
     constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = true) {
-        const resolvedBaseConfig = baseConfig ?? SING_BOX_CONFIG;
+        const defaultConfig = singboxVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
+        const resolvedBaseConfig = baseConfig ?? defaultConfig;
         super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
 
         this.selectedRules = selectedRules;
@@ -26,8 +27,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.externalUiDownloadUrl = externalUiDownloadUrl;
         this.singboxVersion = singboxVersion;  // '1.11' or '1.12'
 
-        if (this.config?.dns?.servers?.length > 0) {
-            this.config.dns.servers[0].detour = this.t('outboundNames.Node Select');
+        if (resolvedBaseConfig === defaultConfig) {
+            const proxyDns = this.config.dns.servers.find(server => server.tag === 'dns_proxy');
+            proxyDns.detour = this.t('outboundNames.Node Select');
         }
     }
 
@@ -521,7 +523,10 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
     formatConfig() {
         const rules = generateRules(this.selectedRules, this.customRules);
-        const { site_rule_sets, ip_rule_sets } = generateRuleSets(this.selectedRules, this.customRules);
+        const dnsRules = this.config.dns?.rules ?? [];
+        // DNS can depend on domain rule sets that are disabled for traffic routing.
+        const dnsSiteRules = ['private', 'cn'].filter(tag => dnsRules.some(rule => [].concat(rule?.rule_set).includes(tag)));
+        const { site_rule_sets, ip_rule_sets } = generateRuleSets(this.selectedRules, this.customRules, { dnsSiteRules });
 
         this.config.route.rule_set = [...site_rule_sets, ...ip_rule_sets];
 
@@ -602,6 +607,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.config.route.rules.unshift(
             { action: 'sniff' },
             { protocol: 'dns', action: 'hijack-dns' },
+            ...(this.config.inbounds?.some(inbound => inbound?.type === 'direct' && inbound.tag === 'dns-in')
+                ? [{ inbound: 'dns-in', action: 'hijack-dns' }]
+                : []),
             { clash_mode: 'direct', outbound: 'DIRECT' },
             { clash_mode: 'global', outbound: this.t('outboundNames.Node Select') }
         );

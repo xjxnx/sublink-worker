@@ -8,6 +8,81 @@ import { sanitizeClashProxyGroups } from '../src/builders/helpers/clashConfigUti
 const t = createTranslator('zh-CN');
 
 describe('Clash Builder Tests', () => {
+  it('uses the default Clash ports, rule mode and sniffer settings', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const builder = new ClashConfigBuilder(input, 'minimal', [], null, 'zh-CN', 'test-agent');
+    const config = yaml.load(await builder.build());
+
+    expect(config['mixed-port']).toBe(7890);
+    expect(config.mode).toBe('rule');
+    expect(config).not.toHaveProperty('port');
+    expect(config).not.toHaveProperty('socks-port');
+    expect(config.sniffer).toStrictEqual({
+      enable: true,
+      'force-dns-mapping': true,
+      'parse-pure-ip': true,
+      'override-destination': true,
+      sniff: {
+        HTTP: { ports: [80, '8080-8880'] },
+        TLS: { ports: [443, 8443] },
+        QUIC: { ports: [443, 8443] }
+      },
+      'skip-domain': ['dlg.io.mi.com']
+    });
+  });
+
+  it('includes the DNS domain providers even when the corresponding routing rules are disabled', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const builder = new ClashConfigBuilder(input, ['Youtube'], [], null, 'zh-CN', 'mihomo/1.19.0');
+    const config = yaml.load(await builder.build());
+    const domesticDoh = ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'];
+
+    expect(config.dns).toStrictEqual({
+      enable: true,
+      ipv6: false,
+      listen: '0.0.0.0:1053',
+      'enhanced-mode': 'fake-ip',
+      'fake-ip-range': '198.18.0.1/15',
+      'use-hosts': false,
+      'respect-rules': true,
+      'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+      'proxy-server-nameserver': domesticDoh,
+      'direct-nameserver': domesticDoh,
+      nameserver: ['https://dns.cloudflare.com/dns-query', 'https://dns.google/dns-query'],
+      'nameserver-policy': { 'rule-set:cn': domesticDoh },
+      'fake-ip-filter': [
+        'rule-set:private', 'rule-set:cn', '*.lan', '*.local', '*.localhost', '*.invalid', '*.test', '*.example',
+        '*.localdomain', '*.home.arpa', '+.push.apple.com', 'swscan.apple.com', 'mesu.apple.com',
+        '*.msftconnecttest.com', '*.msftncsi.com', '*.ipv6.microsoft.com', 'time.*.apple.com', 'time.*.com',
+        'time.*.gov', 'time.*.edu.cn', '+.pool.ntp.org', 'ntp.*.com', 'ntp1.aliyun.com', 'ntp.tencent.com',
+        'ntp.ntsc.ac.cn', '*.ntp.org.cn', 'stun.*.*', 'stun.*.*.*', 'teredo.*.*', 'teredo.*.*.*'
+      ]
+    });
+    for (const name of ['cn', 'private']) {
+      expect(config['rule-providers'][name]).toMatchObject({
+        behavior: 'domain',
+        format: 'mrs',
+        path: `./ruleset/${name}.mrs`,
+        url: expect.stringMatching(new RegExp(`/geosite/${name}\\.mrs$`))
+      });
+      expect(config.rules.some(rule => rule.startsWith(`RULE-SET,${name},`))).toBe(false);
+    }
+  });
+
+  it('uses compatible default DNS fields for legacy Clash', async () => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const builder = new ClashConfigBuilder(input, ['Youtube'], [], null, 'zh-CN', 'Clash/1.18.0');
+    const config = yaml.load(await builder.build());
+
+    for (const field of ['nameserver-policy', 'respect-rules', 'proxy-server-nameserver', 'direct-nameserver']) {
+      expect(config.dns).not.toHaveProperty(field);
+    }
+    expect(config.dns['fake-ip-filter']).toContain('*.lan');
+    expect(config.dns['fake-ip-filter'].some(pattern => pattern.startsWith('rule-set:'))).toBe(false);
+    expect(config['rule-providers']).not.toHaveProperty('cn');
+    expect(config['rule-providers']).not.toHaveProperty('private');
+  });
+
   it('should clean up proxy-groups and remove non-existent proxies', async () => {
     const input = `
 proxies:
@@ -40,7 +115,7 @@ proxy-groups:
     expect(actual).toEqual(expected);
   });
 
-  it('should reference user-defined proxy-providers in generated proxy-groups', async () => {
+  it('uses provider nodes through Node Select while defaulting the ad block group to REJECT', async () => {
     const input = `
 proxy-providers:
   my-provider:
@@ -58,13 +133,22 @@ proxies:
     password: test
 `;
 
-    const builder = new ClashConfigBuilder(input, 'minimal', [], null, 'zh-CN', 'test-agent');
+    const builder = new ClashConfigBuilder(input, ['Ad Block'], [], null, 'zh-CN', 'test-agent');
     const yamlText = await builder.build();
     const built = yaml.load(yamlText);
 
     const nodeSelect = (built['proxy-groups'] || []).find(g => g && g.name === '🚀 节点选择');
     expect(nodeSelect).toBeDefined();
     expect(nodeSelect.use).toContain('my-provider');
+
+    const adBlockName = t('outboundNames.Ad Block');
+    const adBlock = built['proxy-groups'].find(group => group.name === adBlockName);
+    expect(adBlock).toStrictEqual({
+      type: 'select',
+      name: adBlockName,
+      proxies: ['REJECT', 'DIRECT', nodeSelect.name]
+    });
+    expect(built.rules).toContain(`RULE-SET,category-ads-all,${adBlockName}`);
   });
 
   it('sanitizeClashProxyGroups should not remove provider node references when group uses providers', () => {
@@ -87,28 +171,101 @@ proxies:
     expect(grp.proxies).toContain('node-from-provider');
   });
 
-  it('should default Private and Location:CN groups to DIRECT', async () => {
+  it.each([
+    ['mihomo/1.19.0', 'mrs'],
+    ['Clash/1.18.0', 'yaml']
+  ])('prioritizes the private domain and IP rules for %s', async (userAgent, format) => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const customRules = [{ name: 'Custom', src_ip_cidr: '192.0.2.1/32' }];
+    const builder = new ClashConfigBuilder(input, ['Ad Block', 'Private', 'Location:CN'], customRules, null, 'zh-CN', userAgent);
+    const config = yaml.load(await builder.build());
+    const privateName = t('outboundNames.Private');
+    const privateRules = [
+      `RULE-SET,private,${privateName}`,
+      `RULE-SET,private-ip,${privateName},no-resolve`
+    ];
+
+    expect(config['rule-providers'].private).toEqual({
+      type: 'http',
+      format,
+      behavior: 'domain',
+      url: `https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/raw/refs/heads/meta/geo/geosite/private.${format}`,
+      path: `./ruleset/private.${format}`,
+      interval: 86400
+    });
+    expect(config['rule-providers']['private-ip']).toMatchObject({ format, behavior: 'ipcidr' });
+    expect(config.rules.slice(0, 3)).toEqual([...privateRules, 'SRC-IP-CIDR,192.0.2.1/32,Custom']);
+    expect(config.rules.slice(3)).not.toContain(privateRules[0]);
+    expect(config.rules.slice(3)).not.toContain(privateRules[1]);
+  });
+
+  it.each([true, false])(
+    'moves only AWS and Azure ahead of the Microsoft rule when selected: %s',
+    async includeMicrosoft => {
+      const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+      const selected = ['Private', 'Youtube', 'Apple', 'Cloud Services'];
+      if (includeMicrosoft) selected.push('Microsoft');
+      const customRules = [{ name: 'Custom', site: ['aws'] }];
+      const builder = new ClashConfigBuilder(input, selected, customRules, null, 'zh-CN', 'test-agent');
+      const config = yaml.load(await builder.build());
+
+      const privateName = t('outboundNames.Private');
+      const cloudName = t('outboundNames.Cloud Services');
+      const cloudRules = [`RULE-SET,aws,${cloudName}`, `RULE-SET,azure,${cloudName}`];
+      expect(config.rules).toEqual([
+        `RULE-SET,private,${privateName}`,
+        `RULE-SET,private-ip,${privateName},no-resolve`,
+        'RULE-SET,aws,Custom',
+        `RULE-SET,youtube,${t('outboundNames.Youtube')}`,
+        ...(includeMicrosoft ? [...cloudRules, `RULE-SET,microsoft,${t('outboundNames.Microsoft')}`] : []),
+        `RULE-SET,apple,${t('outboundNames.Apple')}`,
+        ...(includeMicrosoft ? [] : cloudRules),
+        `RULE-SET,digitalocean,${cloudName}`,
+        `RULE-SET,heroku,${cloudName}`,
+        `RULE-SET,dropbox,${cloudName}`,
+        `MATCH,${t('outboundNames.Fall Back')}`
+      ]);
+    }
+  );
+
+  it.each([
+    ['Gaming', 'mihomo/1.19.0', 'mrs'],
+    ['Gaming:steam', 'Clash/1.18.0', 'yaml']
+  ])('routes Steam China before %s with a %s client', async (selected, userAgent, format) => {
+    const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+    const config = yaml.load(await new ClashConfigBuilder(input, [selected], [], null, 'zh-CN', userAgent).build());
+    const chinaName = t('outboundNames.Location:CN');
+    expect(config['rule-providers']['steam-cn']).toStrictEqual({
+      type: 'http',
+      format,
+      behavior: 'domain',
+      url: `https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/raw/refs/heads/meta/geo/geosite/steam@cn.${format}`,
+      path: `./ruleset/steam-cn.${format}`,
+      interval: 86400
+    });
+    expect(config['proxy-groups'].find(group => group.name === chinaName)?.proxies[0]).toBe('DIRECT');
+    const steamIndex = config.rules.indexOf(`RULE-SET,steam,${t(`outboundNames.${selected}`)}`);
+    expect(steamIndex).toBeGreaterThan(0);
+    expect(config.rules[steamIndex - 1]).toBe(`RULE-SET,steam-cn,${chinaName}`);
+  });
+
+  it('should put DIRECT first in groups that default to a direct connection', async () => {
     const input = `
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#HK-Node-1
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:444#US-Node-1
     `;
 
-    const builder = new ClashConfigBuilder(input, 'minimal', [], null, 'zh-CN', 'test-agent');
+    const directRules = ['Private', 'Location:CN', 'Bilibili', 'Apple', 'Microsoft'];
+    const builder = new ClashConfigBuilder(input, [...directRules, 'Non-China'], [], null, 'zh-CN', 'test-agent');
     const yamlText = await builder.build();
     const built = yaml.load(yamlText);
 
-    const privateName = t('outboundNames.Private');
-    const cnName = t('outboundNames.Location:CN');
-
-    const privateGroup = (built['proxy-groups'] || []).find(g => g && g.name === privateName);
-    const cnGroup = (built['proxy-groups'] || []).find(g => g && g.name === cnName);
-
-    expect(privateGroup).toBeDefined();
-    expect(cnGroup).toBeDefined();
-
-    // DIRECT should be the first option (default selected)
-    expect(privateGroup.proxies[0]).toBe('DIRECT');
-    expect(cnGroup.proxies[0]).toBe('DIRECT');
+    for (const rule of directRules) {
+      const group = built['proxy-groups'].find(g => g.name === t(`outboundNames.${rule}`));
+      expect(group?.proxies).toEqual([
+        'DIRECT', t('outboundNames.Node Select'), 'HK-Node-1', 'US-Node-1', 'REJECT'
+      ]);
+    }
 
     // Other groups should NOT default to DIRECT
     const fallbackName = t('outboundNames.Fall Back');
